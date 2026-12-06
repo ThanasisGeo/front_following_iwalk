@@ -102,6 +102,7 @@ def path_loss(out, label, cfg, hist=None):
             # Penalise heat-map mass on non-free cells (|occupancy| > 0), as in train.py.
             occ = label['env']['map'].to(dev).float().abs()
             terms['collision'] = (occ * out['traj_map']).mean() * loss_cfg.get('weight_collision', 1.0)
+    terms.update(out.get('extra_losses', {}))  # model-specific terms, already weighted (PathDWAL: speed, score, ...)
     return sum(terms.values()), {k: v.item() for k, v in terms.items()}
 
 
@@ -256,7 +257,9 @@ def main(args):
                 poses_inp = add_joint_noise(poses_inp, joint_noise)
             optimizer.zero_grad()
             hist = poses_inp['pose']['pose'][:, :, cfg['dataset_specs']['root_idx'], :2].to(device).float()
-            loss, terms = path_loss(model(poses_inp), poses_label, cfg, hist)
+            # PathDWAL also takes the labels while training (teacher forcing, its own extra losses)
+            out = model(poses_inp, poses_label) if getattr(model, 'uses_label', False) else model(poses_inp)
+            loss, terms = path_loss(out, poses_label, cfg, hist)
             loss.backward()
             optimizer.step()
             losses.append(loss.item())

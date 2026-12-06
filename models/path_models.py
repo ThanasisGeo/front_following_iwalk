@@ -13,6 +13,8 @@
 #                 UNet state_dicts, so results/real_Path_GRU_exp/models/pathnet_3600.pt loads directly.
 #   PathUNetPose  M1: the same UNet, but its bottleneck MLP also receives the past skeletons, encoded by
 #                 PoseHistEncoder (small per-frame MLP + GRU over root-relative skeletons), model_specs.pose_input: learned
+#   PathDWAL      the map enters only through DWAL candidate paths (utils/dwal.py): speed head -> scorer ->
+#                 corrector (CLAUDE/dwal_architecture.md). No UNet. Its own model_specs are read in PathDWAL.__init__.
 #
 #   model_specs.traj_map_input (default true): false = the UNet sees ONLY the occupancy map (1 input channel)
 #                 instead of [occupancy map + 15 past-path heat-maps]. The past hip positions still reach the
@@ -42,6 +44,7 @@ import torch
 from torch import nn
 
 from models.pathnet import UNet
+from utils.dwal import RADII, DWAL, arc_line, arc_line_heading, reach_features
 from utils.gta_utils import map2traj, get_relative_pose
 
 # Bones of a reduced skeleton shared by all datasets (COCO-17 joint indices; 'H' = hip midpoint, 'S' = shoulder
@@ -286,9 +289,133 @@ class PathUNetPose(PathUNet):
             raise ValueError("PathUNetPose needs model_specs.pose_input 'learned'")
 
 
+GAP_FEATURES = ('n_gaps', 'gap_width', 'to_left_edge', 'to_right_edge', 'straightest_in_gap', 'gap_has_straight')
+N_CAND_FEATURES = 1 + len(RADII) + 1 + len(RADII) + len(GAP_FEATURES)  # k, free_len, unknown_frac, margin, gaps
+
+
+def mlp(n_in, width, n_out, dropout=0.0, zero_last=False):
+    layers = nn.Sequential(nn.Linear(n_in, width), nn.ReLU(), nn.Dropout(dropout), nn.Linear(width, n_out))
+    if zero_last:  # the head starts at 0: no speed change / no correction until it has learned something
+        nn.init.zeros_(layers[-1].weight)
+        nn.init.zeros_(layers[-1].bias)
+    return layers
+
+
+class PathDWAL(nn.Module):
+    # The DWAL model (CLAUDE/dwal_architecture.md, section 3). The map enters only through the DWAL candidate paths
+    # (utils/dwal.py, no learned parameters); four small learned parts work in sequence:
+    #   person  pose history (PoseHistEncoder) + past root path
+    #   (1) speed head    past speed + learned change, and an acceleration -> walked distance s(t), reach R = s(end)
+    #   (2) candidates    per candidate: k, free length (4 body radii), unknown share, margins to R, gap features
+    #   (3) scorer        1D convolution along the candidate list (sharp left -> sharp right) -> one logit each
+    #   (4) corrector     bounded (along, lateral) offsets for the chosen candidate
+    #   path = chosen candidate read at s(t) + offsets
+    # Training (poses_label given): the corrector works on the candidate closest to the truth (teacher forcing), and
+    # the model returns its own extra losses (speed, scorer, correction size); path_loss adds them.
+    # Inference: the best-scored candidate. The learned parts live in self.pathnet: train_path.py saves model.pathnet.
+    uses_label = True                 # train_path.py passes poses_label to forward() during training
+    MAX_DV, MAX_ACC = 0.5, 0.5        # bounds of the speed change (m/s) and the acceleration (m/s^2)
+
+    def __init__(self, cfg):
+        super().__init__()
+        ds, ms, lc = cfg['dataset_specs'], cfg['model_specs'], cfg['loss']
+        self.n_pred, self.root_idx = ds['n_pred'], ds['root_idx']
+        self.dt = 1.0 / ds.get('hz', 5)
+        self.vel_frames = ms.get('cv_vel_frames', 4)        # past speed over the last 4 frames (0.8 s at 5 Hz)
+        self.bound = ms.get('correction_bound', 0.5)        # B: largest offset (m), from tools/dwal_oracle.py
+        self.label_sigma = ms.get('label_sigma', 0.25)      # m: width of the soft labels of the scorer
+        self.weights = {'speed': lc.get('weight_speed', 1.0), 'score': lc.get('weight_score', 0.1),
+                        'correction': lc.get('weight_correction', 0.1)}
+        self.pose_input = 'learned'
+        self.dwal = DWAL()
+        n_cand, d_pose, w = len(self.dwal.k), ms.get('n_feats_pose_path', 128), ms.get('scorer_width', 32)
+        n_person = d_pose + ds['n_hist'] * 2
+        conv = lambda c_in, dil: nn.Conv1d(c_in, w, 5, padding=2 * dil, dilation=dil)
+        self.pathnet = nn.ModuleDict({
+            'pose_encoder': PoseHistEncoder(ds['n_joints'], self.root_idx, d_pose),
+            'speed_head': mlp(n_person, 64, 2, zero_last=True),
+            'scorer_person': nn.Linear(n_person, 32),                 # the person, for every candidate
+            'scorer_profile': nn.Linear(n_cand, 32),                  # B: the whole margin profile, for every candidate
+            'scorer': nn.Sequential(conv(N_CAND_FEATURES + 64, 1), nn.ReLU(), conv(w, 2), nn.ReLU(),
+                                    conv(w, 4), nn.ReLU(), nn.Conv1d(w, 1, 1)),   # C: sees about +-14 neighbours
+            'corrector': mlp(n_person + 2 * N_CAND_FEATURES + 3, ms.get('cv_head_width', 256), 2 * self.n_pred,
+                             ms.get('mlp_dropout', 0.0), zero_last=True),
+        })
+
+    def candidate_features(self, maps, reach):
+        # (B, K, N_CAND_FEATURES) per-candidate features and (B, K) margin profile, for maps (B, 40, 40)
+        free_len, unknown_frac = self.dwal(maps)
+        r = reach_features(free_len, reach, self.dwal.k)
+        gaps = torch.stack([r[name] for name in GAP_FEATURES], dim=-1)
+        k = self.dwal.k.expand(len(maps), -1)[..., None]
+        return torch.cat((k, free_len, unknown_frac[..., None], r['margin'], gaps), dim=-1), r['profile']
+
+    def forward(self, poses_inp, poses_label=None):
+        dev = self.dwal.k.device
+        pose = poses_inp['pose']['pose'].to(dev).float()                       # (B, n_hist, J, 3)
+        maps = poses_inp['env']['map'][:, 0, :, :, 0].to(dev).float()          # (B, 40, 40)
+        hist = pose[:, :, self.root_idx, :2]                                   # past root path (B, n_hist, 2)
+        bs, n = len(pose), torch.arange(len(pose), device=dev)
+        person = torch.cat((self.pathnet['pose_encoder'](pose), hist.reshape(bs, -1)), dim=1)
+
+        # (1) speed -> walked distance s(t); the reach is passed on detached (the scorer must not bend the speed)
+        v_past = (hist[:, -1] - hist[:, -1 - self.vel_frames]).norm(dim=-1) / (self.vel_frames * self.dt)
+        dv, acc = self.pathnet['speed_head'](person).tanh().unbind(-1)
+        t = torch.arange(1, self.n_pred + 1, device=dev) * self.dt
+        speed = ((v_past + self.MAX_DV * dv)[:, None] + self.MAX_ACC * acc[:, None] * t).clamp(min=0)
+        walked = torch.cumsum(speed * self.dt, dim=1)                          # (B, n_pred)
+
+        # (2) candidates and (3) scorer
+        feats, profile = self.candidate_features(maps, walked[:, -1].detach())
+        context = torch.cat((self.pathnet['scorer_person'](person), self.pathnet['scorer_profile'](profile)), dim=1)
+        x = torch.cat((feats, context[:, None].expand(-1, feats.shape[1], -1)), dim=-1)
+        logits = self.pathnet['scorer'](x.transpose(1, 2))[:, 0]               # (B, K)
+        probs = logits.softmax(dim=1)
+
+        # which candidate is corrected: the best-scored one, or (training) the one closest to the truth
+        if poses_label is not None:
+            gt = poses_label['pose']['pose'][:, :, self.root_idx, :2].to(dev).float()
+            s_true = torch.diff(torch.cat((hist[:, -1:], gt), 1), dim=1).norm(dim=-1).cumsum(1)
+            cand = hist[:, None, -1:] + arc_line(self.dwal.k[None, :, None], s_true[:, None])   # (B, K, T, 2)
+            dist = (cand - gt[:, None]).norm(dim=-1).mean(-1)                  # (B, K) ADE of every candidate
+            chosen = dist.argmin(1)
+        else:
+            chosen = probs.argmax(1)
+        other = probs.scatter(1, chosen[:, None], -1.0).argmax(1)              # runner-up: best-scored other one
+
+        # (4) corrector: (along, lateral) offsets in the chosen candidate's own direction, each within +-bound.
+        # It reads the scorer's confidence (detached: only the scorer loss trains the scorer).
+        p = probs.detach()
+        corr_in = torch.cat((person, feats[n, chosen], feats[n, other], p[n, chosen, None], p[n, other, None],
+                             walked[:, -1:]), dim=1)
+        along, lateral = (self.bound * self.pathnet['corrector'](corr_in).tanh()).reshape(bs, self.n_pred, 2).unbind(-1)
+        k = self.dwal.k[chosen][:, None]
+        heading = arc_line_heading(k, walked)
+        base = hist[:, -1:] + arc_line(k, walked)                              # chosen candidate read at s(t)
+        offset = torch.stack((along * heading.cos() - lateral * heading.sin(),
+                              along * heading.sin() + lateral * heading.cos()), dim=-1)
+        out = {'traj': base + offset, 'probs': probs}
+
+        if poses_label is not None:
+            target = (-dist.pow(2) / (2 * self.label_sigma ** 2)).softmax(dim=1)   # soft labels from the distances
+            out['extra_losses'] = {
+                'speed': self.weights['speed'] * (walked - s_true).abs().mean(),
+                'score': self.weights['score'] * -(target * logits.log_softmax(dim=1)).sum(1).mean(),
+                'correction': self.weights['correction'] * (along.pow(2) + lateral.pow(2)).mean(),
+            }
+        return out
+
+    def save_ckpt(self, path):
+        torch.save(self.pathnet.state_dict(), path)
+
+    def load_ckpt(self, path, device=None):
+        self.pathnet.load_state_dict(torch.load(path, map_location=device or self.dwal.k.device))
+
+
 named_path_models = {
     'PathUNet': PathUNet,
     'PathUNetPose': PathUNetPose,
+    'PathDWAL': PathDWAL,
 }
 
 
