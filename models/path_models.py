@@ -305,7 +305,7 @@ class PathDWAL(nn.Module):
     # The DWAL model (CLAUDE/dwal_architecture.md, section 3). The map enters only through the DWAL candidate paths
     # (utils/dwal.py, no learned parameters); four small learned parts work in sequence:
     #   person  pose history (PoseHistEncoder) + past root path
-    #   (1) speed head    past speed + learned change, and an acceleration -> walked distance s(t), reach R = s(end)
+    #   (1) speed head    past speed + learned change, constant over the horizon -> walked distance s(t), reach R = s(end)
     #   (2) candidates    start along the walking direction of the last 0.8 s (as CV), not the dataset's +x (the
     #                     last 0.2 s step, which sways with the gait); turned into the dataset's frame by yaw.
     #                     Per candidate: k, free length (4 body radii), unknown share, margins to R, gap features
@@ -316,7 +316,7 @@ class PathDWAL(nn.Module):
     # the model returns its own extra losses (speed, scorer, correction size); path_loss adds them.
     # Inference: the best-scored candidate. The learned parts live in self.pathnet: train_path.py saves model.pathnet.
     uses_label = True                 # train_path.py passes poses_label to forward() during training
-    MAX_DV, MAX_ACC = 0.5, 0.5        # bounds of the speed change (m/s) and the acceleration (m/s^2)
+    MAX_DV = 0.5                      # bound of the speed change (m/s)
 
     def __init__(self, cfg):
         super().__init__()
@@ -335,7 +335,7 @@ class PathDWAL(nn.Module):
         conv = lambda c_in, dil: nn.Conv1d(c_in, w, 5, padding=2 * dil, dilation=dil)
         self.pathnet = nn.ModuleDict({
             'pose_encoder': PoseHistEncoder(ds['n_joints'], self.root_idx, d_pose),
-            'speed_head': mlp(n_person, 64, 2, zero_last=True),
+            'speed_head': mlp(n_person, 64, 1, zero_last=True),
             'scorer_person': nn.Linear(n_person, 32),                 # the person, for every candidate
             'scorer_profile': nn.Linear(n_cand, 32),                  # B: the whole margin profile, for every candidate
             'scorer': nn.Sequential(conv(N_CAND_FEATURES + 64, 1), nn.ReLU(), conv(w, 2), nn.ReLU(),
@@ -366,10 +366,10 @@ class PathDWAL(nn.Module):
 
         # (1) speed -> walked distance s(t); the reach is passed on detached (the scorer must not bend the speed)
         v_past = step.norm(dim=-1) / (self.vel_frames * self.dt)
-        dv, acc = self.pathnet['speed_head'](person).tanh().unbind(-1)
+        # One constant speed, no acceleration: in the data the speed changes by a step, not a ramp (true acc ~ 0)
+        speed = (v_past + self.MAX_DV * self.pathnet['speed_head'](person)[:, 0].tanh()).clamp(min=0)   # (B,)
         t = torch.arange(1, self.n_pred + 1, device=dev) * self.dt
-        speed = ((v_past + self.MAX_DV * dv)[:, None] + self.MAX_ACC * acc[:, None] * t).clamp(min=0)
-        walked = torch.cumsum(speed * self.dt, dim=1)                          # (B, n_pred)
+        walked = speed[:, None] * t                                            # (B, n_pred)
 
         # (2) candidates and (3) scorer
         feats, profile = self.candidate_features(maps, walked[:, -1].detach(), yaw)
