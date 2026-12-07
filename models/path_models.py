@@ -44,7 +44,7 @@ import torch
 from torch import nn
 
 from models.pathnet import UNet
-from utils.dwal import RADII, DWAL, arc_line, arc_line_heading, reach_features
+from utils.dwal import RADII, DWAL, arc_line, arc_line_heading, reach_features, rotate
 from utils.gta_utils import map2traj, get_relative_pose
 
 # Bones of a reduced skeleton shared by all datasets (COCO-17 joint indices; 'H' = hip midpoint, 'S' = shoulder
@@ -306,7 +306,9 @@ class PathDWAL(nn.Module):
     # (utils/dwal.py, no learned parameters); four small learned parts work in sequence:
     #   person  pose history (PoseHistEncoder) + past root path
     #   (1) speed head    past speed + learned change, and an acceleration -> walked distance s(t), reach R = s(end)
-    #   (2) candidates    per candidate: k, free length (4 body radii), unknown share, margins to R, gap features
+    #   (2) candidates    start along the walking direction of the last 0.8 s (as CV), not the dataset's +x (the
+    #                     last 0.2 s step, which sways with the gait); turned into the dataset's frame by yaw.
+    #                     Per candidate: k, free length (4 body radii), unknown share, margins to R, gap features
     #   (3) scorer        1D convolution along the candidate list (sharp left -> sharp right) -> one logit each
     #   (4) corrector     bounded (along, lateral) offsets for the chosen candidate
     #   path = chosen candidate read at s(t) + offsets
@@ -342,9 +344,9 @@ class PathDWAL(nn.Module):
                              ms.get('mlp_dropout', 0.0), zero_last=True),
         })
 
-    def candidate_features(self, maps, reach):
+    def candidate_features(self, maps, reach, yaw):
         # (B, K, N_CAND_FEATURES) per-candidate features and (B, K) margin profile, for maps (B, 40, 40)
-        free_len, unknown_frac = self.dwal(maps)
+        free_len, unknown_frac = self.dwal(maps, yaw)
         r = reach_features(free_len, reach, self.dwal.k)
         gaps = torch.stack([r[name] for name in GAP_FEATURES], dim=-1)
         k = self.dwal.k.expand(len(maps), -1)[..., None]
@@ -358,15 +360,19 @@ class PathDWAL(nn.Module):
         bs, n = len(pose), torch.arange(len(pose), device=dev)
         person = torch.cat((self.pathnet['pose_encoder'](pose), hist.reshape(bs, -1)), dim=1)
 
+        # walking direction over the last 0.8 s, in the dataset's frame (standing still: atan2(0, 0) = 0, its +x)
+        step = hist[:, -1] - hist[:, -1 - self.vel_frames]
+        yaw = torch.atan2(step[:, 1], step[:, 0])                              # (B,)
+
         # (1) speed -> walked distance s(t); the reach is passed on detached (the scorer must not bend the speed)
-        v_past = (hist[:, -1] - hist[:, -1 - self.vel_frames]).norm(dim=-1) / (self.vel_frames * self.dt)
+        v_past = step.norm(dim=-1) / (self.vel_frames * self.dt)
         dv, acc = self.pathnet['speed_head'](person).tanh().unbind(-1)
         t = torch.arange(1, self.n_pred + 1, device=dev) * self.dt
         speed = ((v_past + self.MAX_DV * dv)[:, None] + self.MAX_ACC * acc[:, None] * t).clamp(min=0)
         walked = torch.cumsum(speed * self.dt, dim=1)                          # (B, n_pred)
 
         # (2) candidates and (3) scorer
-        feats, profile = self.candidate_features(maps, walked[:, -1].detach())
+        feats, profile = self.candidate_features(maps, walked[:, -1].detach(), yaw)
         context = torch.cat((self.pathnet['scorer_person'](person), self.pathnet['scorer_profile'](profile)), dim=1)
         x = torch.cat((feats, context[:, None].expand(-1, feats.shape[1], -1)), dim=-1)
         logits = self.pathnet['scorer'](x.transpose(1, 2))[:, 0]               # (B, K)
@@ -376,7 +382,8 @@ class PathDWAL(nn.Module):
         if poses_label is not None:
             gt = poses_label['pose']['pose'][:, :, self.root_idx, :2].to(dev).float()
             s_true = torch.diff(torch.cat((hist[:, -1:], gt), 1), dim=1).norm(dim=-1).cumsum(1)
-            cand = hist[:, None, -1:] + arc_line(self.dwal.k[None, :, None], s_true[:, None])   # (B, K, T, 2)
+            cand = hist[:, None, -1:] + rotate(arc_line(self.dwal.k[None, :, None], s_true[:, None]),
+                                               yaw[:, None, None])             # (B, K, T, 2)
             dist = (cand - gt[:, None]).norm(dim=-1).mean(-1)                  # (B, K) ADE of every candidate
             chosen = dist.argmin(1)
         else:
@@ -390,8 +397,8 @@ class PathDWAL(nn.Module):
                              walked[:, -1:]), dim=1)
         along, lateral = (self.bound * self.pathnet['corrector'](corr_in).tanh()).reshape(bs, self.n_pred, 2).unbind(-1)
         k = self.dwal.k[chosen][:, None]
-        heading = arc_line_heading(k, walked)
-        base = hist[:, -1:] + arc_line(k, walked)                              # chosen candidate read at s(t)
+        heading = yaw[:, None] + arc_line_heading(k, walked)                   # in the dataset's frame
+        base = hist[:, -1:] + rotate(arc_line(k, walked), yaw[:, None])        # chosen candidate read at s(t)
         offset = torch.stack((along * heading.cos() - lateral * heading.sin(),
                               along * heading.sin() + lateral * heading.cos()), dim=-1)
         out = {'traj': base + offset, 'probs': probs}

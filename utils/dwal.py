@@ -3,16 +3,18 @@
 # (CLAUDE/dwal_architecture.md, section 4)
 # =====================================================================================================
 # DWAL (dwal_planner/, G. Moustris) simulates arc-line paths ahead of a robot and checks them against a costmap.
-# This file ports the parts we need, for a person in the actor frame (origin = the person at "now", +x = forward,
-# +y = left). The ROS package itself is not changed.
+# This file ports the parts we need, for a person. The ROS package itself is not changed.
 #
 #   candidate  one curvature k: an arc of curvature k until the heading has turned 90 deg, then a straight line
 #              (as generateTrajectory in dwal_planner/src/libdwal_cluster.cpp). k > 0 turns left, k = 0 is straight.
 #   the set    K = 57 curvatures, spaced as in the package (path endpoints ALPHA apart on a circle of radius R_REF),
 #              centred on straight ahead, ordered sharp left -> sharp right. The same in every window.
+#   frames     the candidates are built in the walking frame (origin = the person at "now", +x = the walking
+#              direction, +y = left). The map is in the dataset's frame, whose +x is the last 0.2 s step. yaw = the
+#              walking direction in the dataset's frame; rotate(points, yaw) takes walking-frame points to it.
 #
 #   arc_line(k, s)       the point at arc length s on candidate k (closed form, any s); arc_line_heading: its heading
-#   DWAL()(maps)         per candidate: how far it stays free (4 body radii) and its share of unknown cells
+#   DWAL()(maps, yaw)    per candidate: how far it stays free (4 body radii) and its share of unknown cells
 #   reach_features(...)  per candidate: margin to the person's reach, and the gap features (a gap = one option)
 #
 # `python utils/dwal.py` runs the checks of section 4.4 (closed form vs the package's loop, mirror symmetry).
@@ -64,6 +66,13 @@ def arc_line_heading(k, s):
     return k * torch.minimum(s, math.pi / (2 * kk.abs()))
 
 
+def rotate(xy, yaw):
+    """Points xy (..., 2) turned by yaw (rad, shape of xy[..., 0] or broadcastable) about the origin."""
+    c, s = yaw.cos(), yaw.sin()
+    x, y = xy.unbind(-1)
+    return torch.stack((c * x - s * y, s * x + c * y), dim=-1)
+
+
 class DWAL(torch.nn.Module):
     """The candidate set (built once) and its collision check on a batch of maps (no learned parameters)."""
 
@@ -71,22 +80,28 @@ class DWAL(torch.nn.Module):
         super().__init__()
         k = curvatures()
         s = torch.arange(0, LENGTH + DS / 2, DS)                     # (P,) arc length of every point
-        v = (arc_line(k[:, None], s[None]) + MAP_EXTENT) / CELL      # (K, P, 2) points in cell units
-        # A point exactly on a cell edge touches both cells; elsewhere `lo` and `hi` are the same cell. This keeps
-        # the check mirror-symmetric (the straight candidate runs along the edge between rows 19 and 20).
         self.register_buffer('k', k)
         self.register_buffer('s', s)
-        self.register_buffer('lo', (torch.ceil(v) - 1).long().clamp(0, N_CELLS - 1))
-        self.register_buffer('hi', torch.floor(v).long().clamp(0, N_CELLS - 1))
-        self.register_buffer('inside', ((v >= 0) & (v <= N_CELLS)).all(-1))  # (K, P); outside the map = unknown
+        self.register_buffer('points', arc_line(k[:, None], s[None]))  # (K, P, 2) m, in the walking frame
         for i, r in enumerate(RADII):  # disc of radius r: the cells whose centre is within r of the middle cell
             d = torch.arange(-math.ceil(r / CELL), math.ceil(r / CELL) + 1) * CELL
             self.register_buffer(f'disc{i}', ((d[:, None] ** 2 + d[None] ** 2) <= r ** 2 + 1e-9).float()[None, None])
 
-    def lookup(self, grid):
+    def cells(self, yaw):
+        # The candidates turned by yaw (B,) into the map's frame -> the cells under every point (B, K, P, 2)
+        # and whether the point is on the map (B, K, P). A point exactly on a cell edge touches both cells;
+        # elsewhere `lo` and `hi` are the same cell. This keeps the check mirror-symmetric (with yaw = 0 the
+        # straight candidate runs along the edge between rows 19 and 20).
+        v = (rotate(self.points, yaw[:, None, None]) + MAP_EXTENT) / CELL
+        lo = (torch.ceil(v) - 1).long().clamp(0, N_CELLS - 1)
+        hi = torch.floor(v).long().clamp(0, N_CELLS - 1)
+        return lo, hi, ((v >= 0) & (v <= N_CELLS)).all(-1)
+
+    def lookup(self, grid, lo, hi):
         # grid (B, 40, 40) bool -> (B, K, P): True if the cell(s) under a candidate point are True
-        rows, cols = (self.lo[..., 1], self.hi[..., 1]), (self.lo[..., 0], self.hi[..., 0])
-        return torch.stack([grid[:, r, c] for r in rows for c in cols]).any(0)
+        b = torch.arange(len(grid), device=grid.device)[:, None, None]
+        rows, cols = (lo[..., 1], hi[..., 1]), (lo[..., 0], hi[..., 0])
+        return torch.stack([grid[b, r, c] for r in rows for c in cols]).any(0)
 
     def blocked(self, maps):
         """maps (B, 40, 40): 1 occupied, 0 free, < 0 unknown (Real-IM) -> (B, len(RADII), 40, 40) bool: the walls
@@ -95,20 +110,22 @@ class DWAL(torch.nn.Module):
         discs = [getattr(self, f'disc{i}') for i in range(len(RADII))]
         return torch.cat([F.conv2d(occupied, d, padding=d.shape[-1] // 2) for d in discs], dim=1) > 0
 
-    def forward(self, maps):
-        """maps (B, 40, 40): 1 occupied, 0 free, < 0 unknown (Real-IM).
+    def forward(self, maps, yaw=None):
+        """maps (B, 40, 40): 1 occupied, 0 free, < 0 unknown (Real-IM); yaw (B,): the direction (rad, in the map's
+        frame) the candidates start in, None = the map's +x.
         Returns free_len (B, K, 4): arc length (m) until a body of each radius in RADII hits an occupied cell
         (LENGTH if never), and unknown_frac (B, K): share of the free part's points in unknown cells or off the map."""
+        lo, hi, inside = self.cells(maps.new_zeros(len(maps)) if yaw is None else yaw)
         blocked = self.blocked(maps)
         free_len = []
         for i, r in enumerate(RADII):
             # Points within r of the start are not checked: the person stands there (the package also assumes
             # its start is free). Points off the map are unknown, so free.
-            hit = self.lookup(blocked[:, i]) & self.inside & (self.s >= r)
+            hit = self.lookup(blocked[:, i], lo, hi) & inside & (self.s >= r)
             first = self.s[hit.float().argmax(-1)]                   # arc length of the first blocked point
             free_len.append(torch.where(hit.any(-1), first, torch.full_like(first, LENGTH)))
         free_len = torch.stack(free_len, dim=-1)
-        unknown = self.lookup(maps < 0) | ~self.inside
+        unknown = self.lookup(maps < 0, lo, hi) | ~inside
         free_part = self.s <= free_len[..., MAIN, None]
         unknown_frac = (unknown & free_part).sum(-1) / free_part.sum(-1)
         return free_len, unknown_frac
@@ -168,9 +185,12 @@ if __name__ == '__main__':
                for k in dwal.k if k != 0)
     print(f'closed form vs the package loop: largest difference {diff * 1000:.2f} mm')
 
-    # 2. Mirror symmetry: a map mirrored left <-> right (rows flipped) gives the same features, candidates reversed.
+    # 2. Mirror symmetry: a map mirrored left <-> right (rows flipped), with the walking direction mirrored too
+    #    (yaw -> -yaw), gives the same features, candidates reversed.
     g = torch.Generator().manual_seed(0)
     cells = torch.rand(256, N_CELLS, N_CELLS, generator=g)
     maps = torch.where(cells < 0.05, 1.0, torch.where(cells < 0.25, -0.01, 0.0))
-    (f, u), (fm, um) = dwal(maps), dwal(maps.flip(1))
-    print('mirror check:', 'passed' if torch.equal(f, fm.flip(1)) and torch.equal(u, um.flip(1)) else 'FAILED')
+    for name, yaw in (('yaw = 0', torch.zeros(256)), ('yaw within +-20 deg', (torch.rand(256, generator=g) - 0.5) * 0.7)):
+        (f, u), (fm, um) = dwal(maps, yaw), dwal(maps.flip(1), -yaw)
+        same = torch.equal(f, fm.flip(1)) and torch.equal(u, um.flip(1))
+        print(f'mirror check, {name}:', 'passed' if same else 'FAILED')
