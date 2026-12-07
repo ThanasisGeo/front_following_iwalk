@@ -1,5 +1,5 @@
 # DWAL model on Real-IM (CLAUDE/dwal_architecture.md, models/path_models.py: PathDWAL). The map enters only through
-# the DWAL candidate paths (utils/dwal.py); speed head -> scorer -> bounded corrector.
+# the DWAL candidate paths (utils/dwal.py); speed from the past (no learning) -> scorer -> bounded corrector.
 # Data, split, LR schedule and mirror augmentation as v2 (real_PathUNetPoseSmallCVObst), to compare with it.
 # Differences from v2: no UNet and no obstacle loss (the map is in the candidates), no past-path maps, and the path
 # loss is the mean distance (euclidean), so that every loss term is in metres (the scorer's term in nats).
@@ -7,7 +7,8 @@ dataset: Real_IM
 model_name: PathDWAL
 model_specs:
   n_feats_pose_path: 128    # pose-history feature (PoseHistEncoder, as v2)
-  cv_vel_frames: 4          # past speed from the last 4 frames (0.8 s), as v2's constant velocity
+  cv_vel_frames: 4          # walking direction from the last 4 frames (0.8 s), as v2's constant velocity
+  speed_half_life: 1.6      # s: speed = past step speeds averaged, weights halving every 1.6 s back
   scorer_width: 32          # channels of the 1D convolution along the candidate list
   cv_head_width: 256        # hidden width of the corrector
   mlp_dropout: 0.2          # dropout inside the corrector, as v2's head
@@ -51,7 +52,6 @@ loss:
   use_obstacle: false
   weight_traj: 1
   weight_final_pos: 1
-  weight_speed: 1.0         # |walked distance - true walked distance| (m)
   weight_score: 0.1         # cross-entropy of the scorer against the soft labels
   weight_correction: 0.1    # mean squared offset (m^2): keeps the corrector from doing the scorer's job
 

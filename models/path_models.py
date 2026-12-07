@@ -295,7 +295,7 @@ N_CAND_FEATURES = 1 + len(RADII) + 1 + len(RADII) + len(GAP_FEATURES)  # k, free
 
 def mlp(n_in, width, n_out, dropout=0.0, zero_last=False):
     layers = nn.Sequential(nn.Linear(n_in, width), nn.ReLU(), nn.Dropout(dropout), nn.Linear(width, n_out))
-    if zero_last:  # the head starts at 0: no speed change / no correction until it has learned something
+    if zero_last:  # the head starts at 0: no correction until it has learned something
         nn.init.zeros_(layers[-1].weight)
         nn.init.zeros_(layers[-1].bias)
     return layers
@@ -303,31 +303,34 @@ def mlp(n_in, width, n_out, dropout=0.0, zero_last=False):
 
 class PathDWAL(nn.Module):
     # The DWAL model (CLAUDE/dwal_architecture.md, section 3). The map enters only through the DWAL candidate paths
-    # (utils/dwal.py, no learned parameters); four small learned parts work in sequence:
+    # (utils/dwal.py, no learned parameters). The stages work in sequence:
     #   person  pose history (PoseHistEncoder) + past root path
-    #   (1) speed head    past speed + learned change, constant over the horizon -> walked distance s(t), reach R = s(end)
+    #   (1) speed         one constant speed, no learning: the past 0.2 s step speeds averaged with weights that halve
+    #                     every speed_half_life seconds back -> walked distance s(t) = speed * t, reach R = s(end)
     #   (2) candidates    start along the walking direction of the last 0.8 s (as CV), not the dataset's +x (the
     #                     last 0.2 s step, which sways with the gait); turned into the dataset's frame by yaw.
     #                     Per candidate: k, free length (4 body radii), unknown share, margins to R, gap features
-    #   (3) scorer        1D convolution along the candidate list (sharp left -> sharp right) -> one logit each
-    #   (4) corrector     bounded (along, lateral) offsets for the chosen candidate
+    #   (3) scorer        (learned) 1D convolution along the candidate list (sharp left -> sharp right) -> one logit each
+    #   (4) corrector     (learned) bounded (along, lateral) offsets for the chosen candidate
     #   path = chosen candidate read at s(t) + offsets
     # Training (poses_label given): the corrector works on the candidate closest to the truth (teacher forcing), and
-    # the model returns its own extra losses (speed, scorer, correction size); path_loss adds them.
+    # the model returns its own extra losses (scorer, correction size); path_loss adds them.
     # Inference: the best-scored candidate. The learned parts live in self.pathnet: train_path.py saves model.pathnet.
     uses_label = True                 # train_path.py passes poses_label to forward() during training
-    MAX_DV = 0.5                      # bound of the speed change (m/s)
 
     def __init__(self, cfg):
         super().__init__()
         ds, ms, lc = cfg['dataset_specs'], cfg['model_specs'], cfg['loss']
         self.n_pred, self.root_idx = ds['n_pred'], ds['root_idx']
         self.dt = 1.0 / ds.get('hz', 5)
-        self.vel_frames = ms.get('cv_vel_frames', 4)        # past speed over the last 4 frames (0.8 s at 5 Hz)
+        self.vel_frames = ms.get('cv_vel_frames', 4)        # walking direction over the last 4 frames (0.8 s at 5 Hz)
         self.bound = ms.get('correction_bound', 0.5)        # B: largest offset (m), from tools/dwal_oracle.py
         self.label_sigma = ms.get('label_sigma', 0.25)      # m: width of the soft labels of the scorer
-        self.weights = {'speed': lc.get('weight_speed', 1.0), 'score': lc.get('weight_score', 0.1),
-                        'correction': lc.get('weight_correction', 0.1)}
+        self.weights = {'score': lc.get('weight_score', 0.1), 'correction': lc.get('weight_correction', 0.1)}
+        # speed weights of the n_hist - 1 past steps (oldest first): halve every speed_half_life seconds back, sum 1
+        age = torch.arange(ds['n_hist'] - 2, -1, -1) * self.dt
+        w = 0.5 ** (age / ms.get('speed_half_life', 1.6))
+        self.register_buffer('speed_weights', w / w.sum(), persistent=False)
         self.pose_input = 'learned'
         self.dwal = DWAL()
         n_cand, d_pose, w = len(self.dwal.k), ms.get('n_feats_pose_path', 128), ms.get('scorer_width', 32)
@@ -335,7 +338,6 @@ class PathDWAL(nn.Module):
         conv = lambda c_in, dil: nn.Conv1d(c_in, w, 5, padding=2 * dil, dilation=dil)
         self.pathnet = nn.ModuleDict({
             'pose_encoder': PoseHistEncoder(ds['n_joints'], self.root_idx, d_pose),
-            'speed_head': mlp(n_person, 64, 1, zero_last=True),
             'scorer_person': nn.Linear(n_person, 32),                 # the person, for every candidate
             'scorer_profile': nn.Linear(n_cand, 32),                  # B: the whole margin profile, for every candidate
             'scorer': nn.Sequential(conv(N_CAND_FEATURES + 64, 1), nn.ReLU(), conv(w, 2), nn.ReLU(),
@@ -361,18 +363,17 @@ class PathDWAL(nn.Module):
         person = torch.cat((self.pathnet['pose_encoder'](pose), hist.reshape(bs, -1)), dim=1)
 
         # walking direction over the last 0.8 s, in the dataset's frame (standing still: atan2(0, 0) = 0, its +x)
-        step = hist[:, -1] - hist[:, -1 - self.vel_frames]
-        yaw = torch.atan2(step[:, 1], step[:, 0])                              # (B,)
+        d = hist[:, -1] - hist[:, -1 - self.vel_frames]
+        yaw = torch.atan2(d[:, 1], d[:, 0])                                    # (B,)
 
-        # (1) speed -> walked distance s(t); the reach is passed on detached (the scorer must not bend the speed)
-        v_past = step.norm(dim=-1) / (self.vel_frames * self.dt)
-        # One constant speed, no acceleration: in the data the speed changes by a step, not a ramp (true acc ~ 0)
-        speed = (v_past + self.MAX_DV * self.pathnet['speed_head'](person)[:, 0].tanh()).clamp(min=0)   # (B,)
+        # (1) speed: weighted average of the past step speeds (recent steps weigh more) -> walked distance s(t)
+        step_speed = (hist[:, 1:] - hist[:, :-1]).norm(dim=-1) / self.dt       # (B, n_hist - 1)
+        speed = step_speed @ self.speed_weights                                # (B,)
         t = torch.arange(1, self.n_pred + 1, device=dev) * self.dt
         walked = speed[:, None] * t                                            # (B, n_pred)
 
         # (2) candidates and (3) scorer
-        feats, profile = self.candidate_features(maps, walked[:, -1].detach(), yaw)
+        feats, profile = self.candidate_features(maps, walked[:, -1], yaw)
         context = torch.cat((self.pathnet['scorer_person'](person), self.pathnet['scorer_profile'](profile)), dim=1)
         x = torch.cat((feats, context[:, None].expand(-1, feats.shape[1], -1)), dim=-1)
         logits = self.pathnet['scorer'](x.transpose(1, 2))[:, 0]               # (B, K)
@@ -406,7 +407,6 @@ class PathDWAL(nn.Module):
         if poses_label is not None:
             target = (-dist.pow(2) / (2 * self.label_sigma ** 2)).softmax(dim=1)   # soft labels from the distances
             out['extra_losses'] = {
-                'speed': self.weights['speed'] * (walked - s_true).abs().mean(),
                 'score': self.weights['score'] * -(target * logits.log_softmax(dim=1)).sum(1).mean(),
                 'correction': self.weights['correction'] * (along.pow(2) + lateral.pow(2)).mean(),
             }
