@@ -1,6 +1,7 @@
 # Models that tools/export_predictions.py can run, by short name.
 # To add a model: give it a name, then EITHER `run:` (a results/<run> folder that contains config.yml and models/)
 # OR `cfg:` (a cfg name, for models without a run folder), plus `ckpt:` (path to the .pt file).
+# Optional `set:` overrides the cfg (same syntax as eval_path.py --set), e.g. an inference option of the model.
 # `label` is what the viewer shows. `default: true` models are exported when --models is not given.
 # A model trained on a sequence is marked "seen" for that sequence (from its cfg train list) so the viewer can warn.
 
@@ -33,4 +34,16 @@ tw5_s1:
   run: results/real_PathUNetPoseSmallCVObst_tw5
   ckpt: results/real_PathUNetPoseSmallCVObst_tw5/models/pathnet_best.pt
   label: "v2 + turns weighted 5x (s1)"
+  default: true
+
+dwal_v4:
+  run: results/real_PathDWAL_dwal_v4
+  ckpt: results/real_PathDWAL_dwal_v4/models/pathnet_400.pt   # final epoch: its best-val ckpt is unreliable on turns
+  label: "DWAL v4 (s0)"
+
+dwal_v4_mc:                     # the same model, followed path = arc of the mean curvature (better on test, 3 seeds)
+  run: results/real_PathDWAL_dwal_v4
+  ckpt: results/real_PathDWAL_dwal_v4/models/pathnet_400.pt
+  set: ['model_specs.decision=mean_curvature']
+  label: "DWAL v4, mean curvature (s0)"
   default: true

@@ -7,12 +7,14 @@ dataset: Real_IM
 model_name: PathDWAL
 model_specs:
   n_feats_pose_path: 128    # pose-history feature (PoseHistEncoder, as v2)
-  cv_vel_frames: 4          # walking direction from the last 4 frames (0.8 s), as v2's constant velocity
+  cv_vel_frames: 5          # walking direction from the last 5 frames (1.0 s; v4: 4 frames = 0.8 s, as v2's CV)
+  decision: mean_curvature  # inference: follow the arc of the probability-weighted mean curvature (v4: argmax)
   speed_half_life: 1.6      # s: speed = past step speeds averaged, weights halving every 1.6 s back
   scorer_width: 32          # channels of the 1D convolution along the candidate list
   cv_head_width: 256        # hidden width of the corrector
   mlp_dropout: 0.2          # dropout inside the corrector, as v2's head
   correction_bound: 0.5     # m: largest offset of the corrector (covers ~95% of windows, tools/dwal_oracle.py)
+  correction: sideways      # corrector: sideways offsets only (v4: both; its along part did not carry over to test)
   label_sigma: 0.25         # m: soft labels of the scorer = softmax(-ADE^2 / (2 sigma^2)) over the candidates
 
 dataset_specs:

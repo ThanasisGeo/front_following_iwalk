@@ -13,7 +13,8 @@
 # Everything is in the actor frame of each window (person at the origin at "now"), metres.
 # Window index `fidx` = index into joints_a / pose_a_mat_list of that sequence's dataset .npz.
 # For every model and sequence the file stores seen_<model>: True if the model was TRAINED on that sequence,
-# so its predictions there are not test results.
+# so its predictions there are not test results. DWAL models also store probs_<model> (N, 57), selected_<model>
+# (the chosen path before the correction) and candidates_<model> (N, 57, 15, 2: every candidate read at s(t)).
 # =====================================================================================================
 import argparse
 import os
@@ -28,7 +29,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from datasets.dataset_gta import DatasetGTA  # noqa: E402
 from models.path_models import get_path_model  # noqa: E402
-from utils.path_utils import apply_test_seq, constant_velocity, load_cfg, predict, score  # noqa: E402
+from utils.path_utils import apply_overrides, apply_test_seq, constant_velocity, load_cfg, predict, score  # noqa: E402
 
 MAP_EXTENT = 2.5  # the stored occupancy / path maps cover +-2.5 m (0.125 m cells), whatever the cfg says
 
@@ -39,14 +40,17 @@ def load_registry():
 
 
 def model_cfg(spec):
-    # The model's own cfg: config.yml of its run folder if present, else the named cfg file.
+    # The model's own cfg: config.yml of its run folder if present, else the named cfg file. Then the entry's
+    # `set:` overrides, if any (e.g. an inference option: model_specs.decision=mean_curvature).
     run_cfg = os.path.join(spec['run'], 'config.yml') if spec.get('run') else None
     if run_cfg and os.path.exists(run_cfg):
         with open(run_cfg) as f:
-            return yaml.safe_load(f)
-    if not spec.get('cfg'):
+            cfg = yaml.safe_load(f)
+    elif spec.get('cfg'):
+        cfg = load_cfg(spec['cfg'])
+    else:
         raise SystemExit(f"model {spec}: needs a run folder with config.yml or a `cfg:` entry")
-    return load_cfg(spec['cfg'])
+    return apply_overrides(cfg, spec.get('set'))
 
 
 def all_sequences():
@@ -90,6 +94,7 @@ def main(args):
                 out['pred_cv'] = constant_velocity(res['hist'], cfg['dataset_specs']['n_pred'], sc['thresholds']['vel_frames'])
             assert res['keys'] == keys, 'window order differs between models'
             out[f'pred_{name}'], out[f'seen_{name}'] = res['pred'], np.array(seen)
+            out.update({f'{key}_{name}': res[key] for key in ('probs', 'selected', 'candidates') if key in res})
             out[f'label_name_{name}'] = np.array(spec.get('label', name))
             print(f"{seq}: {name:14s} {spec['ckpt']}{'   (TRAINED on this sequence)' if seen else ''}")
         for name in names + ['cv']:

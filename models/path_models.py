@@ -307,15 +307,19 @@ class PathDWAL(nn.Module):
     #   person  pose history (PoseHistEncoder) + past root path
     #   (1) speed         one constant speed, no learning: the past 0.2 s step speeds averaged with weights that halve
     #                     every speed_half_life seconds back -> walked distance s(t) = speed * t, reach R = s(end)
-    #   (2) candidates    start along the walking direction of the last 0.8 s (as CV), not the dataset's +x (the
-    #                     last 0.2 s step, which sways with the gait); turned into the dataset's frame by yaw.
+    #   (2) candidates    start along the walking direction of the last cv_vel_frames frames (0.8 s in v4, 1.0 s
+    #                     from v5), not the dataset's +x (the last 0.2 s step, which sways with the gait); turned
+    #                     into the dataset's frame by yaw.
     #                     Per candidate: k, free length (4 body radii), unknown share, margins to R, gap features
     #   (3) scorer        (learned) 1D convolution along the candidate list (sharp left -> sharp right) -> one logit each
-    #   (4) corrector     (learned) bounded (along, lateral) offsets for the chosen candidate
+    #   (4) corrector     (learned) bounded (along, lateral) offsets for the chosen candidate; with
+    #                     model_specs.correction = 'sideways' only the lateral ones (the along one stays 0)
     #   path = chosen candidate read at s(t) + offsets
     # Training (poses_label given): the corrector works on the candidate closest to the truth (teacher forcing), and
     # the model returns its own extra losses (scorer, correction size); path_loss adds them.
-    # Inference: the best-scored candidate. The learned parts live in self.pathnet: train_path.py saves model.pathnet.
+    # Inference (model_specs.decision): 'argmax' = the best-scored candidate; 'mean_curvature' = the arc-line of the
+    # probability-weighted mean curvature sum_j p_j k_j. The learned parts live in self.pathnet: train_path.py saves
+    # model.pathnet.
     uses_label = True                 # train_path.py passes poses_label to forward() during training
 
     def __init__(self, cfg):
@@ -323,8 +327,12 @@ class PathDWAL(nn.Module):
         ds, ms, lc = cfg['dataset_specs'], cfg['model_specs'], cfg['loss']
         self.n_pred, self.root_idx = ds['n_pred'], ds['root_idx']
         self.dt = 1.0 / ds.get('hz', 5)
-        self.vel_frames = ms.get('cv_vel_frames', 4)        # walking direction over the last 4 frames (0.8 s at 5 Hz)
+        self.vel_frames = ms.get('cv_vel_frames', 4)        # walking direction over the last n frames (4 = 0.8 s at 5 Hz)
+        self.decision = ms.get('decision', 'argmax')        # inference: 'argmax' or 'mean_curvature' (see above)
+        assert self.decision in ('argmax', 'mean_curvature'), f'unknown decision rule {self.decision!r}'
         self.bound = ms.get('correction_bound', 0.5)        # B: largest offset (m), from tools/dwal_oracle.py
+        self.correction = ms.get('correction', 'both')      # 'both' (along + sideways) or 'sideways' only
+        assert self.correction in ('both', 'sideways'), f'unknown correction {self.correction!r}'
         self.label_sigma = ms.get('label_sigma', 0.25)      # m: width of the soft labels of the scorer
         self.weights = {'score': lc.get('weight_score', 0.1), 'correction': lc.get('weight_correction', 0.1)}
         # speed weights of the n_hist - 1 past steps (oldest first): halve every speed_half_life seconds back, sum 1
@@ -379,7 +387,9 @@ class PathDWAL(nn.Module):
         logits = self.pathnet['scorer'](x.transpose(1, 2))[:, 0]               # (B, K)
         probs = logits.softmax(dim=1)
 
-        # which candidate is corrected: the best-scored one, or (training) the one closest to the truth
+        # which path is followed and corrected: (training) the candidate closest to the truth, or (inference) the
+        # best-scored candidate, or the arc-line of the mean curvature, which gets the features of the candidate
+        # nearest to it. k_path (B,): its curvature
         if poses_label is not None:
             gt = poses_label['pose']['pose'][:, :, self.root_idx, :2].to(dev).float()
             s_true = torch.diff(torch.cat((hist[:, -1:], gt), 1), dim=1).norm(dim=-1).cumsum(1)
@@ -387,8 +397,13 @@ class PathDWAL(nn.Module):
                                                yaw[:, None, None])             # (B, K, T, 2)
             dist = (cand - gt[:, None]).norm(dim=-1).mean(-1)                  # (B, K) ADE of every candidate
             chosen = dist.argmin(1)
+            k_path = self.dwal.k[chosen]
+        elif self.decision == 'mean_curvature':
+            k_path = probs @ self.dwal.k
+            chosen = (self.dwal.k[None] - k_path[:, None]).abs().argmin(1)
         else:
             chosen = probs.argmax(1)
+            k_path = self.dwal.k[chosen]
         other = probs.scatter(1, chosen[:, None], -1.0).argmax(1)              # runner-up: best-scored other one
 
         # (4) corrector: (along, lateral) offsets in the chosen candidate's own direction, each within +-bound.
@@ -397,12 +412,17 @@ class PathDWAL(nn.Module):
         corr_in = torch.cat((person, feats[n, chosen], feats[n, other], p[n, chosen, None], p[n, other, None],
                              walked[:, -1:]), dim=1)
         along, lateral = (self.bound * self.pathnet['corrector'](corr_in).tanh()).reshape(bs, self.n_pred, 2).unbind(-1)
-        k = self.dwal.k[chosen][:, None]
+        if self.correction == 'sideways':  # the walked distance stays the speed estimate's (no learned speed-up)
+            along = torch.zeros_like(along)
+        k = k_path[:, None]
         heading = yaw[:, None] + arc_line_heading(k, walked)                   # in the dataset's frame
-        base = hist[:, -1:] + rotate(arc_line(k, walked), yaw[:, None])        # chosen candidate read at s(t)
+        base = hist[:, -1:] + rotate(arc_line(k, walked), yaw[:, None])        # chosen path read at s(t)
         offset = torch.stack((along * heading.cos() - lateral * heading.sin(),
                               along * heading.sin() + lateral * heading.cos()), dim=-1)
-        out = {'traj': base + offset, 'probs': probs}
+        out = {'traj': base + offset, 'probs': probs, 'selected': base}
+        if poses_label is None:  # for the viewers: every candidate read at s(t), in the dataset's frame (B, K, T, 2)
+            out['candidates'] = hist[:, None, -1:] + rotate(arc_line(self.dwal.k[None, :, None], walked[:, None]),
+                                                            yaw[:, None, None])
 
         if poses_label is not None:
             target = (-dist.pow(2) / (2 * self.label_sigma ** 2)).softmax(dim=1)   # soft labels from the distances

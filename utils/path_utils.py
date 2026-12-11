@@ -125,13 +125,17 @@ def test_set_name(cfg):
 @torch.no_grad()
 def predict(model, loader, root_idx):
     # Runs the model over a loader. Returns numpy arrays: pred/gt (N, n_pred, 2), hist (N, n_hist, 2),
-    # occ (N, H, W) occupancy map, and keys "<sequence>.<window index>".
+    # occ (N, H, W) occupancy map, and keys "<sequence>.<window index>". Plus, for models that return them
+    # (PathDWAL): probs (N, K), selected (N, n_pred, 2) the chosen path before correction, candidates (N, K, n_pred, 2).
     model.eval()
     # gt_z: root height of the true future (the actor frame's origin is the root at "now", so 0 = current height).
     # pred_z: predicted root height (models with predict_height), otherwise the current height (0).
     out = {'pred': [], 'pred_z': [], 'gt': [], 'gt_z': [], 'hist': [], 'occ': [], 'keys': []}
     for poses_inp, poses_label in loader:
         o = model(poses_inp)
+        for key in ('probs', 'selected', 'candidates'):
+            if key in o:
+                out.setdefault(key, []).append(o[key].cpu().numpy())
         gt_z = poses_label['pose']['pose'][:, :, root_idx, 2].numpy()
         out['pred'].append(o['traj'].cpu().numpy())
         out['pred_z'].append(o['height'].cpu().numpy() if 'height' in o else np.zeros_like(gt_z))
