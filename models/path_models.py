@@ -330,6 +330,7 @@ class PathDWAL(nn.Module):
         self.vel_frames = ms.get('cv_vel_frames', 4)        # walking direction over the last n frames (4 = 0.8 s at 5 Hz)
         self.decision = ms.get('decision', 'argmax')        # inference: 'argmax' or 'mean_curvature' (see above)
         assert self.decision in ('argmax', 'mean_curvature'), f'unknown decision rule {self.decision!r}'
+        self.unknown_as_free = ms.get('unknown_as_free', False)  # True: the map's unknown cells (< 0) count as free
         self.bound = ms.get('correction_bound', 0.5)        # B: largest offset (m), from tools/dwal_oracle.py
         self.correction = ms.get('correction', 'both')      # 'both' (along + sideways) or 'sideways' only
         assert self.correction in ('both', 'sideways'), f'unknown correction {self.correction!r}'
@@ -366,6 +367,8 @@ class PathDWAL(nn.Module):
         dev = self.dwal.k.device
         pose = poses_inp['pose']['pose'].to(dev).float()                       # (B, n_hist, J, 3)
         maps = poses_inp['env']['map'][:, 0, :, :, 0].to(dev).float()          # (B, 40, 40)
+        if self.unknown_as_free:                                               # unknown (-0.01) -> free (0)
+            maps = maps.clamp(min=0)
         hist = pose[:, :, self.root_idx, :2]                                   # past root path (B, n_hist, 2)
         bs, n = len(pose), torch.arange(len(pose), device=dev)
         person = torch.cat((self.pathnet['pose_encoder'](pose), hist.reshape(bs, -1)), dim=1)
